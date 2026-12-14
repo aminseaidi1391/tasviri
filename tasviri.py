@@ -35,15 +35,17 @@ def init_db():
             owner_id INTEGER NOT NULL,
             active INTEGER NOT NULL DEFAULT 0
         )""")
-        admin_name = os.environ.get("ADMIN_USERNAME")
-        admin_password = os.environ.get("ADMIN_PASSWORD")
-        if admin_name and admin_password:
-            found = conn.execute("SELECT id FROM users WHERE username=?", (admin_name,)).fetchone()
-            if not found:
-                conn.execute(
-                    "INSERT INTO users(username,password,role) VALUES(?,?,?)",
-                    (admin_name, generate_password_hash(admin_password), "admin")
-                )
+        # Initial administrator account requested for NOVA ROOM.
+        # The password is stored as a one-way hash, never as plain text in the database.
+        admin_name = "Admin"
+        admin_password = "Admin1391"
+        found = conn.execute("SELECT id FROM users WHERE lower(username)=lower(?)", (admin_name,)).fetchone()
+        if found:
+            conn.execute("UPDATE users SET username=?, password=?, role='admin' WHERE id=?",
+                         (admin_name, generate_password_hash(admin_password), found["id"]))
+        else:
+            conn.execute("INSERT INTO users(username,password,role) VALUES(?,?,?)",
+                         (admin_name, generate_password_hash(admin_password), "admin"))
 
 def logged_in(fn):
     @wraps(fn)
@@ -91,7 +93,7 @@ footer{border-top:1px solid var(--line);padding:25px 0;color:#7785a3;font-size:1
 </head>
 <body><div class="wrap">
 <header class="nav"><a class="logo" href="{{ url_for('home') }}">NOVA<span>ROOM</span></a>
-<nav class="navlinks">{% if session.get('user_id') %}<a href="{{url_for('dashboard')}}">داشبورد</a><span>{{session.get('username')}}</span><a class="pill" href="{{url_for('logout')}}">خروج</a>{% else %}<a href="{{url_for('login')}}">ورود</a><a class="pill" href="{{url_for('register')}}">ساخت حساب</a>{% endif %}</nav></header>
+<nav class="navlinks">{% if session.get('user_id') %}<a href="{{url_for('dashboard')}}">داشبورد</a>{% if session.get('role')=='admin' %}<a href="{{url_for('admin_panel')}}">پنل مدیریت</a>{% endif %}<span>{{session.get('username')}}</span><a class="pill" href="{{url_for('logout')}}">خروج</a>{% else %}<a href="{{url_for('login')}}">ورود</a><a class="pill" href="{{url_for('register')}}">ساخت حساب</a>{% endif %}</nav></header>
 {% with items=get_flashed_messages() %}{% if items %}<div style="padding-top:18px">{% for item in items %}<div class="flash">{{item}}</div>{% endfor %}</div>{% endif %}{% endwith %}
 <main>{% block content %}{% endblock %}</main>
 <footer>NOVA ROOM <span style="color:var(--cyan)">✦</span> فضای هوشمند یادگیری و ارتباط آنلاین</footer>
@@ -99,7 +101,7 @@ footer{border-top:1px solid var(--line);padding:25px 0;color:#7785a3;font-size:1
 """
 
 HOME = r"""{% extends "base.html" %}{% block content %}
-<section class="hero"><div class="hero-glow"></div><div class="hero-copy"><div class="tag"><i class="dot"></i> THE NEXT GENERATION CLASSROOM</div><h1>یادگیری فراتر از<br><span class="gradient">چهار دیوار.</span></h1><p class="lead">با NOVA ROOM کلاس آنلاین خودت را بساز؛ جایی برای آموزش زنده، ارتباط تصویری و همکاری بدون مرز، با تجربه‌ای مدرن و روان.</p><div class="actions"><a class="btn" href="{{url_for('register')}}">🚀 شروع تجربه</a><a class="btn secondary" href="{{url_for('login')}}">ورود به حساب ←</a></div></div></section>
+<section class="hero"><div class="hero-glow"></div><div class="hero-copy"><div class="tag"><i class="dot"></i> THE NEXT GENERATION CLASSROOM</div><h1>یادگیری فراتر از<br><span class="gradient">چهار دیوار.</span></h1><p class="lead">با NOVA ROOM با حساب کاربری خودت اتاق آنلاین بساز و لینک دعوت را با دیگران به اشتراک بگذار؛ جایی برای آموزش زنده، ارتباط تصویری و همکاری بدون مرز، با تجربه‌ای مدرن و روان.</p><div class="actions"><a class="btn" href="{{url_for('register')}}">🚀 شروع تجربه</a><a class="btn secondary" href="{{url_for('login')}}">ورود به حساب ←</a></div></div></section>
 <div class="stats"><div class="stat"><strong>LIVE</strong><span>ارتباط ویدیویی زنده</span></div><div class="stat"><strong>24/7</strong><span>دسترسی به فضای یادگیری</span></div><div class="stat"><strong>∞</strong><span>امکان ساخت کلاس‌های مختلف</span></div></div>
 <section class="features"><article class="feature"><div class="feature-icon">▣</div><h3>کلاس اختصاصی</h3><p>برای هر درس یا گروه آموزشی، اتاقی مجزا ایجاد کن.</p></article><article class="feature"><div class="feature-icon">◉</div><h3>ارتباط زنده</h3><p>با دوربین، میکروفون و اشتراک صفحه با کلاس در ارتباط باش.</p></article><article class="feature"><div class="feature-icon">✧</div><h3>گفتگوی هم‌زمان</h3><p>در محیط کلاس پیام بفرست و با اعضا تعامل داشته باش.</p></article></section>
 {% endblock %}"""
@@ -108,18 +110,18 @@ AUTH = r"""{% extends "base.html" %}{% block content %}<section class="panel aut
 
 DASH = r"""{% extends "base.html" %}{% block content %}
 <section class="page-head"><div><div class="tag"><i class="dot"></i> YOUR LEARNING SPACE</div><h1>داشبورد شما</h1><p>کلاس‌ها و فضای آموزشی خودت را مدیریت کن.</p></div></section>
-{% if session.get('role') in ['admin','teacher'] %}<section class="panel"><h3 style="margin-top:0">＋ ساخت کلاس جدید</h3><form class="create-form" method="post" action="{{url_for('create_room')}}"><input name="title" maxlength="80" required placeholder="مثلاً: کلاس ریاضی پیشرفته"><button class="btn">ایجاد کلاس</button></form></section>{% endif %}
+<section class="panel"><h3 style="margin-top:0">＋ ساخت اتاق جدید</h3><form class="create-form" method="post" action="{{url_for('create_room')}}"><input name="title" maxlength="80" required placeholder="مثلاً: کلاس ریاضی پیشرفته"><button class="btn">ایجاد اتاق و دریافت لینک</button></form><p class="muted" style="margin-bottom:0">بعد از ساخت، لینک اختصاصی اتاق را می‌توانی برای دیگران بفرستی.</p></section>
 <h2 class="section-title">کلاس‌های موجود</h2><div class="rooms">{% for room in rooms %}<article class="room-card"><div class="room-code">NOVA CLASS · {{room.code}}</div><h3>{{room.title}}</h3><p>مدرس: {{room.owner}} · {{'در حال برگزاری' if room.active else 'آماده شروع'}}</p><a class="btn sm" href="{{url_for('classroom',code=room.code)}}">ورود به کلاس ←</a></article>{% else %}<div class="panel muted">هنوز کلاسی ساخته نشده است.</div>{% endfor %}</div>
 {% endblock %}"""
 
 ROOM = r"""{% extends "base.html" %}{% block content %}
-<section class="page-head room-head"><div><div class="tag"><i class="dot"></i> LIVE CLASS · {{room.code}}</div><h1>{{room.title}}</h1><p>{{'کلاس در حال برگزاری است.' if room.active else 'کلاس هنوز شروع نشده است.'}}</p></div>{% if session.get('role')=='admin' or session.get('user_id')==room.owner_id %}<form method="post" action="{{url_for('toggle_room',code=room.code)}}"><button class="btn {{'danger' if room.active else ''}}">{{'پایان کلاس' if room.active else 'شروع کلاس'}}</button></form>{% endif %}</section>
+<section class="page-head room-head"><div><div class="tag"><i class="dot"></i> LIVE CLASS · {{room.code}}</div><h1>{{room.title}}</h1><p>{{'کلاس در حال برگزاری است.' if room.active else 'کلاس هنوز شروع نشده است.'}}</p><button type="button" class="btn sm secondary" id="copyInvite">کپی لینک دعوت</button><span id="copyStatus" class="muted"></span></div>{% if session.get('role')=='admin' or session.get('user_id')==room.owner_id %}<form method="post" action="{{url_for('toggle_room',code=room.code)}}"><button class="btn {{'danger' if room.active else ''}}">{{'پایان کلاس' if room.active else 'شروع کلاس'}}</button></form>{% endif %}</section>
 <div class="class-layout"><section class="panel"><div class="video-grid" id="videos"><video id="localVideo" autoplay muted playsinline></video></div><div class="controls"><button id="cameraBtn" class="btn sm">فعال‌سازی دوربین</button><button id="micBtn" class="btn sm secondary">میکروفون</button><button id="shareBtn" class="btn sm secondary">اشتراک صفحه</button></div><p id="mediaStatus" class="muted">برای شروع تماس، دسترسی دوربین و میکروفون را فعال کن. استفاده از HTTPS الزامی است.</p></section>
 <aside class="panel chat"><h3 style="margin-top:0">گفتگوی کلاس</h3><div class="messages" id="messages"></div><form class="chat-form" id="chatForm"><input id="chatInput" placeholder="پیامت را بنویس..." autocomplete="off"><button class="btn sm">ارسال</button></form></aside></div>
 {% endblock %}
 {% block scripts %}<script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script><script>window.NOVA_CODE={{room.code|tojson}};</script>
 <script>
-(()=>{const code=window.NOVA_CODE,socket=io(),local=document.getElementById('localVideo'),status=document.getElementById('mediaStatus'),messages=document.getElementById('messages');let stream=null,peers=new Map(),screen=null;const cfg={iceServers:[{urls:'stun:stun.l.google.com:19302'}]};
+(()=>{const inviteBtn=document.getElementById('copyInvite');if(inviteBtn){inviteBtn.addEventListener('click',async()=>{const status=document.getElementById('copyStatus');try{await navigator.clipboard.writeText(location.href);status.textContent='لینک اتاق کپی شد؛ برای دوستانت بفرست.'}catch(e){status.textContent='لینک اتاق: '+location.href}})}const code=window.NOVA_CODE,socket=io(),local=document.getElementById('localVideo'),status=document.getElementById('mediaStatus'),messages=document.getElementById('messages');let stream=null,peers=new Map(),screen=null;const cfg={iceServers:[{urls:'stun:stun.l.google.com:19302'}]};
 function msg(user,text){let d=document.createElement('div');d.className='message';let b=document.createElement('b');b.textContent=user+':';let s=document.createElement('span');s.textContent=text;d.append(b,s);messages.append(d);messages.scrollTop=messages.scrollHeight}
 async function startMedia(){stream=await navigator.mediaDevices.getUserMedia({video:true,audio:true});local.srcObject=stream;status.textContent='دوربین و میکروفون فعال هستند.'}
 async function peer(id,offer){let pc=new RTCPeerConnection(cfg);peers.set(id,pc);if(stream)stream.getTracks().forEach(t=>pc.addTrack(t,stream));pc.onicecandidate=e=>{if(e.candidate)socket.emit('signal',{room:code,target:id,signal:{candidate:e.candidate}})};pc.ontrack=e=>{let v=document.getElementById('peer-'+id);if(!v){v=document.createElement('video');v.id='peer-'+id;v.autoplay=true;v.playsInline=true;document.getElementById('videos').append(v)}v.srcObject=e.streams[0]};pc.onconnectionstatechange=()=>{if(['failed','closed','disconnected'].includes(pc.connectionState)){pc.close();peers.delete(id);document.getElementById('peer-'+id)?.remove()}};if(offer){let d=await pc.createOffer();await pc.setLocalDescription(d);socket.emit('signal',{room:code,target:id,signal:{description:pc.localDescription}})}return pc}
@@ -130,6 +132,13 @@ document.getElementById('micBtn').onclick=async()=>{try{if(!stream)await startMe
 document.getElementById('shareBtn').onclick=async()=>{try{screen=await navigator.mediaDevices.getDisplayMedia({video:true});let track=screen.getVideoTracks()[0];for(let pc of peers.values()){let sender=pc.getSenders().find(s=>s.track?.kind==='video');if(sender)await sender.replaceTrack(track)}local.srcObject=screen;track.onended=async()=>{if(stream){local.srcObject=stream;for(let pc of peers.values()){let sender=pc.getSenders().find(s=>s.track?.kind==='video');let cam=stream.getVideoTracks()[0];if(sender&&cam)await sender.replaceTrack(cam)}}}}catch(e){status.textContent='اشتراک‌گذاری صفحه لغو شد.'}};
 })();
 </script>{% endblock %}"""
+
+ADMIN = r"""{% extends "base.html" %}{% block content %}
+<section class="page-head"><div><div class="tag"><i class="dot"></i> NOVA ROOM CONTROL CENTER</div><h1>پنل مدیریت</h1><p>مدیریت کاربران و اتاق‌های ساخته‌شده</p></div><a class="btn secondary" href="{{url_for('dashboard')}}">بازگشت به داشبورد</a></section>
+<div class="stats"><div class="stat"><strong>{{users|length}}</strong><span>کل کاربران</span></div><div class="stat"><strong>{{rooms|length}}</strong><span>کل اتاق‌ها</span></div><div class="stat"><strong>{{active_rooms}}</strong><span>اتاق‌های فعال</span></div></div>
+<h2 class="section-title">کاربران ثبت‌نام‌شده</h2><section class="panel" style="overflow:auto"><table style="width:100%;border-collapse:collapse;min-width:480px"><thead><tr><th style="text-align:right;padding:12px">شناسه</th><th style="text-align:right;padding:12px">نام کاربری</th><th style="text-align:right;padding:12px">نقش</th><th style="text-align:right;padding:12px">عملیات</th></tr></thead><tbody>{% for u in users %}<tr style="border-top:1px solid var(--line)"><td style="padding:12px">{{u.id}}</td><td style="padding:12px">{{u.username}}</td><td style="padding:12px">{{'مدیر' if u.role=='admin' else 'کاربر'}}</td><td style="padding:12px">{% if u.role!='admin' %}<form method="post" action="{{url_for('delete_user',user_id=u.id)}}" onsubmit="return confirm('این حساب و اتاق‌هایش حذف شوند؟')"><button class="btn sm danger">حذف کاربر</button></form>{% else %}—{% endif %}</td></tr>{% else %}<tr><td colspan="4" class="muted">هنوز کاربری وجود ندارد.</td></tr>{% endfor %}</tbody></table></section>
+<h2 class="section-title">همه اتاق‌ها</h2><div class="rooms">{% for r in rooms %}<article class="room-card"><div class="room-code">ROOM · {{r.code}}</div><h3>{{r.title}}</h3><p>سازنده: {{r.owner}} · {{'فعال' if r.active else 'غیرفعال'}}</p><div class="actions"><a class="btn sm" href="{{url_for('classroom',code=r.code)}}">مشاهده اتاق</a><form method="post" action="{{url_for('admin_delete_room',code=r.code)}}" onsubmit="return confirm('این اتاق حذف شود؟')"><button class="btn sm danger">حذف</button></form></div></article>{% else %}<div class="panel muted">هنوز اتاقی ساخته نشده است.</div>{% endfor %}</div>
+{% endblock %}"""
 
 ERROR = r"""{% extends "base.html" %}{% block content %}<section class="panel auth"><div class="tag">NOVA ROOM</div><h1>دسترسی ممکن نیست</h1><p class="muted">{{message}}</p><a class="btn" href="{{url_for('home')}}">بازگشت به خانه</a></section>{% endblock %}"""
 
@@ -144,7 +153,9 @@ def register():
     if request.method == "POST":
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
-        if len(username) < 3 or len(password) < 6:
+        if username.lower() == "admin":
+            flash("این نام کاربری رزرو شده است.")
+        elif len(username) < 3 or len(password) < 6:
             flash("نام کاربری حداقل ۳ و رمز عبور حداقل ۶ کاراکتر باشد.")
         else:
             try:
@@ -186,8 +197,6 @@ def dashboard():
 @app.route("/rooms/create", methods=["POST"])
 @logged_in
 def create_room():
-    if session.get("role") not in ("teacher", "admin"):
-        abort(403)
     title = request.form.get("title", "").strip()[:80]
     if not title:
         flash("عنوان کلاس را وارد کن.")
@@ -217,6 +226,42 @@ def toggle_room(code):
             abort(403)
         conn.execute("UPDATE rooms SET active=? WHERE code=?", (0 if room["active"] else 1, code))
     return redirect(url_for("classroom", code=code))
+
+
+@app.route("/admin")
+@logged_in
+def admin_panel():
+    if session.get("role") != "admin":
+        abort(403)
+    with get_db() as conn:
+        users = conn.execute("SELECT id,username,role FROM users ORDER BY id DESC").fetchall()
+        rooms = conn.execute("SELECT rooms.*,users.username owner FROM rooms JOIN users ON users.id=rooms.owner_id ORDER BY rooms.id DESC").fetchall()
+        active_rooms = conn.execute("SELECT COUNT(*) FROM rooms WHERE active=1").fetchone()[0]
+    return render_template_string(ADMIN, users=users, rooms=rooms, active_rooms=active_rooms, title="پنل مدیریت | NOVA ROOM")
+
+@app.route("/admin/users/<int:user_id>/delete", methods=["POST"])
+@logged_in
+def delete_user(user_id):
+    if session.get("role") != "admin":
+        abort(403)
+    if user_id == session.get("user_id"):
+        flash("امکان حذف حساب مدیر واردشده وجود ندارد.")
+        return redirect(url_for("admin_panel"))
+    with get_db() as conn:
+        conn.execute("DELETE FROM rooms WHERE owner_id=?", (user_id,))
+        conn.execute("DELETE FROM users WHERE id=? AND role!='admin'", (user_id,))
+    flash("حساب کاربر حذف شد.")
+    return redirect(url_for("admin_panel"))
+
+@app.route("/admin/rooms/<code>/delete", methods=["POST"])
+@logged_in
+def admin_delete_room(code):
+    if session.get("role") != "admin":
+        abort(403)
+    with get_db() as conn:
+        conn.execute("DELETE FROM rooms WHERE code=?", (code,))
+    flash("اتاق حذف شد.")
+    return redirect(url_for("admin_panel"))
 
 @app.errorhandler(403)
 def forbidden(_):
