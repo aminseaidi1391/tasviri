@@ -1,144 +1,264 @@
-import os, sqlite3, secrets, string
-from datetime import datetime, timezone
+import os
+import sqlite3
+import secrets
 from functools import wraps
-from flask import Flask, render_template, request, redirect, url_for, session, flash, abort
-from flask_socketio import SocketIO, join_room, leave_room, emit
+from flask import Flask, request, redirect, url_for, session, flash, abort, render_template_string
 from werkzeug.security import generate_password_hash, check_password_hash
+from flask_socketio import SocketIO, join_room, emit
+from jinja2 import DictLoader
 
-BASE=os.path.dirname(os.path.abspath(__file__))
-DB=os.environ.get("DATABASE_PATH",os.path.join(BASE,"nova.db"))
-app=Flask(__name__)
-app.config.update(SECRET_KEY=os.environ.get("SECRET_KEY") or secrets.token_urlsafe(48),
- SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SAMESITE="Lax",
- SESSION_COOKIE_SECURE=os.environ.get("COOKIE_SECURE","0")=="1")
-socketio=SocketIO(app,async_mode="threading",cors_allowed_origins="*")
+# NOVA ROOM - single-file edition
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.path.join(BASE_DIR, "nova_room.db")
 
-def conn():
- c=sqlite3.connect(DB);c.row_factory=sqlite3.Row;return c
-def init():
- with conn() as c:
-  c.executescript("""CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,username TEXT UNIQUE,password TEXT,display TEXT,role TEXT,created TEXT);
-  CREATE TABLE IF NOT EXISTS rooms(id INTEGER PRIMARY KEY,code TEXT UNIQUE,title TEXT,description TEXT,owner INTEGER,status TEXT,created TEXT);""")
-  u=os.getenv("BOOTSTRAP_ADMIN_USER");p=os.getenv("BOOTSTRAP_ADMIN_PASSWORD")
-  if u and p and not c.execute("SELECT id FROM users WHERE username=?",(u,)).fetchone():
-   c.execute("INSERT INTO users(username,password,display,role,created) VALUES(?,?,?,?,?)",(u,generate_password_hash(p),"مدیر سامانه","admin",datetime.now(timezone.utc).isoformat()))
-init()
-def me():
- if not session.get("uid"):return None
- with conn() as c:
-  r=c.execute("SELECT id,username,display,role FROM users WHERE id=?",(session["uid"],)).fetchone()
-  return dict(r) if r else None
-def required(fn):
- @wraps(fn)
- def w(*a,**k):
-  if not me():return redirect(url_for("login",next=request.path))
-  return fn(*a,**k)
- return w
-def allowed(*roles):
- def deco(fn):
-  @wraps(fn)
-  def w(*a,**k):
-   u=me()
-   if not u:return redirect(url_for("login"))
-   if u["role"] not in roles:abort(403)
-   return fn(*a,**k)
-  return w
- return deco
-def getroom(code):
- with conn() as c:
-  r=c.execute("SELECT r.*,u.display AS owner_name FROM rooms r JOIN users u ON u.id=r.owner WHERE code=?",(code,)).fetchone()
-  return dict(r) if r else None
-def manager(u,r):return u and (u["role"]=="admin" or (u["role"]=="teacher" and u["id"]==r["owner"]))
-@app.context_processor
-def context():return {"me":me()}
-@app.get("/")
+app = Flask(__name__)
+app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "change-this-secret-before-deployment")
+socketio = SocketIO(app, cors_allowed_origins=os.environ.get("CORS_ORIGINS", "*"))
+
+def get_db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_db():
+    with get_db() as conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS users(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT UNIQUE NOT NULL,
+            password TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'student'
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS rooms(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            code TEXT UNIQUE NOT NULL,
+            title TEXT NOT NULL,
+            owner_id INTEGER NOT NULL,
+            active INTEGER NOT NULL DEFAULT 0
+        )""")
+        admin_name = os.environ.get("ADMIN_USERNAME")
+        admin_password = os.environ.get("ADMIN_PASSWORD")
+        if admin_name and admin_password:
+            found = conn.execute("SELECT id FROM users WHERE username=?", (admin_name,)).fetchone()
+            if not found:
+                conn.execute(
+                    "INSERT INTO users(username,password,role) VALUES(?,?,?)",
+                    (admin_name, generate_password_hash(admin_password), "admin")
+                )
+
+def logged_in(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if not session.get("user_id"):
+            return redirect(url_for("login"))
+        return fn(*args, **kwargs)
+    return wrapper
+
+BASE = r"""
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#080b18">
+<title>{{ title or 'NOVA ROOM' }}</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@300;400;500;600;700;800;900&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#080b18;--panel:rgba(19,27,49,.78);--line:rgba(255,255,255,.10);--muted:#9ba8c4;--white:#f4f7ff;--cyan:#68f0e4;--blue:#7b9cff;--violet:#a78bfa}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:radial-gradient(ellipse at 12% 8%,#18295b 0,transparent 32%),radial-gradient(ellipse at 90% 50%,#172044 0,transparent 30%),var(--bg);color:var(--white);font-family:Vazirmatn,Tahoma,sans-serif;min-height:100vh}
+body:before{content:"";position:fixed;inset:0;pointer-events:none;opacity:.18;background-image:linear-gradient(rgba(255,255,255,.035) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.035) 1px,transparent 1px);background-size:44px 44px;mask-image:linear-gradient(to bottom,black,transparent 90%)}
+a{color:inherit;text-decoration:none}.wrap{width:min(1160px,92%);margin:auto;position:relative}
+.nav{height:82px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line);position:relative;z-index:3}
+.logo{font-size:22px;font-weight:900;letter-spacing:1.5px}.logo span{color:var(--cyan);margin-right:7px}.navlinks{display:flex;align-items:center;gap:24px;color:#c0cbe0;font-size:13px}.navlinks a:hover{color:var(--cyan)}
+.pill{border:1px solid #68f0e455;padding:9px 16px;border-radius:30px;color:var(--cyan)}
+main{padding:32px 0 76px;min-height:calc(100vh - 145px)}
+.hero{min-height:540px;display:flex;align-items:center;position:relative;overflow:hidden;border:1px solid var(--line);border-radius:34px;padding:70px 8%;background:linear-gradient(100deg,rgba(8,13,30,.97),rgba(10,17,37,.78)),url('https://images.unsplash.com/photo-1523240795612-9a054b0db644?auto=format&fit=crop&w=1800&q=85') center/cover;box-shadow:0 30px 100px #0005}
+.hero-copy{max-width:650px;position:relative;z-index:1}.tag{display:inline-flex;align-items:center;gap:9px;color:var(--cyan);font-size:11px;letter-spacing:2.5px;font-weight:800}.dot{width:7px;height:7px;border-radius:50%;background:var(--cyan);box-shadow:0 0 18px var(--cyan)}
+h1{font-size:clamp(42px,7vw,78px);line-height:1.24;margin:22px 0 16px;font-weight:900;letter-spacing:-2px}.gradient{background:linear-gradient(90deg,var(--cyan),#9bb8ff 55%,#c6a5ff);-webkit-background-clip:text;background-clip:text;color:transparent}
+.lead{color:#aab7d0;line-height:2.2;font-size:15px;max-width:530px}.actions{display:flex;gap:12px;flex-wrap:wrap;margin-top:30px}
+.btn{border:0;display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:13px 23px;border-radius:13px;background:linear-gradient(110deg,var(--cyan),#8db7ff);color:#07101e;font:800 13px Vazirmatn;cursor:pointer;box-shadow:0 10px 30px #68f0e422;transition:.22s}
+.btn:hover{transform:translateY(-3px);filter:brightness(1.08);box-shadow:0 15px 35px #68f0e433}.btn.secondary{background:#ffffff0b;color:var(--white);border:1px solid var(--line);box-shadow:none}.btn.danger{background:linear-gradient(110deg,#ff8d9b,#ffb28d)}.btn.sm{padding:9px 14px;font-size:12px}
+.hero-glow{position:absolute;width:390px;height:390px;border-radius:50%;border:1px solid #68f0e422;left:4%;top:12%;box-shadow:0 0 0 45px #68f0e008,0 0 0 95px #68f0e005}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:15px;margin-top:18px}.stat,.feature,.panel,.room-card{background:var(--panel);border:1px solid var(--line);backdrop-filter:blur(18px);border-radius:22px}
+.stat{padding:18px 22px}.stat strong{font-size:23px;color:var(--cyan);display:block}.stat span{font-size:12px;color:var(--muted)}
+.features{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-top:60px}.feature{padding:24px;transition:.25s}.feature:hover,.room-card:hover{transform:translateY(-5px);border-color:#68f0e455}.feature-icon{width:43px;height:43px;border-radius:14px;display:grid;place-items:center;background:#68f0e418;color:var(--cyan);font-size:20px}.feature h3{margin:16px 0 6px}.feature p,.muted{color:var(--muted);font-size:13px;line-height:2}
+.panel{padding:27px}.auth{width:min(460px,100%);margin:45px auto;padding:34px}.auth h1{font-size:31px;letter-spacing:0;margin:13px 0 22px}.field{display:grid;gap:8px;margin:14px 0}.field label{font-size:12px;color:#bdc8dd}.field input,.create-form input,.chat-form input{width:100%;background:#080f20;border:1px solid var(--line);border-radius:12px;padding:14px;color:white;font:14px Vazirmatn;outline:none}.field input:focus,.create-form input:focus,.chat-form input:focus{border-color:var(--cyan);box-shadow:0 0 0 3px #68f0e414}.auth .btn{width:100%;margin-top:12px}.flash{padding:12px 16px;border-radius:13px;background:#45371c;border:1px solid #a88a45;color:#ffe6a5;margin:0 0 18px;font-size:13px}
+.page-head{display:flex;align-items:center;justify-content:space-between;gap:20px;padding:22px 0 30px}.page-head h1{font-size:38px;letter-spacing:-1px;margin:8px 0}.page-head p{color:var(--muted);margin:0;font-size:13px}
+.section-title{font-size:19px;margin:30px 0 16px}.create-form{display:flex;gap:10px}.create-form input{flex:1}.rooms{display:grid;grid-template-columns:repeat(auto-fill,minmax(245px,1fr));gap:15px}.room-card{padding:23px;transition:.25s}.room-card h3{margin:14px 0 4px}.room-code{color:var(--cyan);font-size:10px;letter-spacing:1.5px}.room-card p{color:var(--muted);font-size:12px}.room-head{display:flex;align-items:center;justify-content:space-between;gap:18px}
+.class-layout{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:16px}.video-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}.video-grid video{width:100%;min-height:190px;object-fit:cover;background:#030713;border:1px solid var(--line);border-radius:15px}.controls{display:flex;gap:9px;flex-wrap:wrap;margin-top:15px}.chat{display:flex;flex-direction:column;min-height:380px}.messages{flex:1;min-height:250px;max-height:450px;overflow:auto}.message{padding:10px 5px;border-bottom:1px solid var(--line);font-size:12px;line-height:1.8}.message b{color:var(--cyan);margin-left:5px}.chat-form{display:flex;gap:7px;margin-top:12px}.chat-form input{min-width:0}.chat-form .btn{padding:8px 13px}
+footer{border-top:1px solid var(--line);padding:25px 0;color:#7785a3;font-size:11px;text-align:center}
+@media(max-width:760px){.nav{height:70px}.navlinks{gap:12px;font-size:11px}.hero{padding:55px 7%;min-height:470px}.hero-glow{left:-45%;top:35%}.stats,.features,.class-layout{grid-template-columns:1fr}.page-head,.room-head{align-items:flex-start;flex-direction:column}.create-form{flex-direction:column}.auth{margin:20px auto}.logo{font-size:18px}}
+</style>
+</head>
+<body><div class="wrap">
+<header class="nav"><a class="logo" href="{{ url_for('home') }}">NOVA<span>ROOM</span></a>
+<nav class="navlinks">{% if session.get('user_id') %}<a href="{{url_for('dashboard')}}">داشبورد</a><span>{{session.get('username')}}</span><a class="pill" href="{{url_for('logout')}}">خروج</a>{% else %}<a href="{{url_for('login')}}">ورود</a><a class="pill" href="{{url_for('register')}}">ساخت حساب</a>{% endif %}</nav></header>
+{% with items=get_flashed_messages() %}{% if items %}<div style="padding-top:18px">{% for item in items %}<div class="flash">{{item}}</div>{% endfor %}</div>{% endif %}{% endwith %}
+<main>{% block content %}{% endblock %}</main>
+<footer>NOVA ROOM <span style="color:var(--cyan)">✦</span> فضای هوشمند یادگیری و ارتباط آنلاین</footer>
+</div>{% block scripts %}{% endblock %}</body></html>
+"""
+
+HOME = r"""{% extends "base.html" %}{% block content %}
+<section class="hero"><div class="hero-glow"></div><div class="hero-copy"><div class="tag"><i class="dot"></i> THE NEXT GENERATION CLASSROOM</div><h1>یادگیری فراتر از<br><span class="gradient">چهار دیوار.</span></h1><p class="lead">با NOVA ROOM کلاس آنلاین خودت را بساز؛ جایی برای آموزش زنده، ارتباط تصویری و همکاری بدون مرز، با تجربه‌ای مدرن و روان.</p><div class="actions"><a class="btn" href="{{url_for('register')}}">🚀 شروع تجربه</a><a class="btn secondary" href="{{url_for('login')}}">ورود به حساب ←</a></div></div></section>
+<div class="stats"><div class="stat"><strong>LIVE</strong><span>ارتباط ویدیویی زنده</span></div><div class="stat"><strong>24/7</strong><span>دسترسی به فضای یادگیری</span></div><div class="stat"><strong>∞</strong><span>امکان ساخت کلاس‌های مختلف</span></div></div>
+<section class="features"><article class="feature"><div class="feature-icon">▣</div><h3>کلاس اختصاصی</h3><p>برای هر درس یا گروه آموزشی، اتاقی مجزا ایجاد کن.</p></article><article class="feature"><div class="feature-icon">◉</div><h3>ارتباط زنده</h3><p>با دوربین، میکروفون و اشتراک صفحه با کلاس در ارتباط باش.</p></article><article class="feature"><div class="feature-icon">✧</div><h3>گفتگوی هم‌زمان</h3><p>در محیط کلاس پیام بفرست و با اعضا تعامل داشته باش.</p></article></section>
+{% endblock %}"""
+
+AUTH = r"""{% extends "base.html" %}{% block content %}<section class="panel auth"><div class="tag"><i class="dot"></i> NOVA ROOM ACCOUNT</div><h1>{{'ساخت حساب جدید' if mode=='register' else 'خوش برگشتی!'}}</h1><p class="muted">{{'برای ورود به دنیای کلاس‌های آنلاین ثبت‌نام کن.' if mode=='register' else 'برای ادامه وارد حساب کاربری خودت شو.'}}</p><form method="post"><div class="field"><label>نام کاربری</label><input name="username" minlength="3" required autocomplete="username" placeholder="نام کاربری شما"></div><div class="field"><label>رمز عبور</label><input name="password" type="password" minlength="6" required autocomplete="{{'new-password' if mode=='register' else 'current-password'}}" placeholder="حداقل ۶ کاراکتر"></div><button class="btn" type="submit">{{'ایجاد حساب کاربری' if mode=='register' else 'ورود به NOVA ROOM'}}</button></form><p class="muted" style="margin-top:20px">{% if mode=='register' %}قبلاً حساب ساخته‌ای؟ <a style="color:var(--cyan)" href="{{url_for('login')}}">وارد شو</a>{% else %}حساب نداری؟ <a style="color:var(--cyan)" href="{{url_for('register')}}">ثبت‌نام کن</a>{% endif %}</p></section>{% endblock %}"""
+
+DASH = r"""{% extends "base.html" %}{% block content %}
+<section class="page-head"><div><div class="tag"><i class="dot"></i> YOUR LEARNING SPACE</div><h1>داشبورد شما</h1><p>کلاس‌ها و فضای آموزشی خودت را مدیریت کن.</p></div></section>
+{% if session.get('role') in ['admin','teacher'] %}<section class="panel"><h3 style="margin-top:0">＋ ساخت کلاس جدید</h3><form class="create-form" method="post" action="{{url_for('create_room')}}"><input name="title" maxlength="80" required placeholder="مثلاً: کلاس ریاضی پیشرفته"><button class="btn">ایجاد کلاس</button></form></section>{% endif %}
+<h2 class="section-title">کلاس‌های موجود</h2><div class="rooms">{% for room in rooms %}<article class="room-card"><div class="room-code">NOVA CLASS · {{room.code}}</div><h3>{{room.title}}</h3><p>مدرس: {{room.owner}} · {{'در حال برگزاری' if room.active else 'آماده شروع'}}</p><a class="btn sm" href="{{url_for('classroom',code=room.code)}}">ورود به کلاس ←</a></article>{% else %}<div class="panel muted">هنوز کلاسی ساخته نشده است.</div>{% endfor %}</div>
+{% endblock %}"""
+
+ROOM = r"""{% extends "base.html" %}{% block content %}
+<section class="page-head room-head"><div><div class="tag"><i class="dot"></i> LIVE CLASS · {{room.code}}</div><h1>{{room.title}}</h1><p>{{'کلاس در حال برگزاری است.' if room.active else 'کلاس هنوز شروع نشده است.'}}</p></div>{% if session.get('role')=='admin' or session.get('user_id')==room.owner_id %}<form method="post" action="{{url_for('toggle_room',code=room.code)}}"><button class="btn {{'danger' if room.active else ''}}">{{'پایان کلاس' if room.active else 'شروع کلاس'}}</button></form>{% endif %}</section>
+<div class="class-layout"><section class="panel"><div class="video-grid" id="videos"><video id="localVideo" autoplay muted playsinline></video></div><div class="controls"><button id="cameraBtn" class="btn sm">فعال‌سازی دوربین</button><button id="micBtn" class="btn sm secondary">میکروفون</button><button id="shareBtn" class="btn sm secondary">اشتراک صفحه</button></div><p id="mediaStatus" class="muted">برای شروع تماس، دسترسی دوربین و میکروفون را فعال کن. استفاده از HTTPS الزامی است.</p></section>
+<aside class="panel chat"><h3 style="margin-top:0">گفتگوی کلاس</h3><div class="messages" id="messages"></div><form class="chat-form" id="chatForm"><input id="chatInput" placeholder="پیامت را بنویس..." autocomplete="off"><button class="btn sm">ارسال</button></form></aside></div>
+{% endblock %}
+{% block scripts %}<script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script><script>window.NOVA_CODE={{room.code|tojson}};</script>
+<script>
+(()=>{const code=window.NOVA_CODE,socket=io(),local=document.getElementById('localVideo'),status=document.getElementById('mediaStatus'),messages=document.getElementById('messages');let stream=null,peers=new Map(),screen=null;const cfg={iceServers:[{urls:'stun:stun.l.google.com:19302'}]};
+function msg(user,text){let d=document.createElement('div');d.className='message';let b=document.createElement('b');b.textContent=user+':';let s=document.createElement('span');s.textContent=text;d.append(b,s);messages.append(d);messages.scrollTop=messages.scrollHeight}
+async function startMedia(){stream=await navigator.mediaDevices.getUserMedia({video:true,audio:true});local.srcObject=stream;status.textContent='دوربین و میکروفون فعال هستند.'}
+async function peer(id,offer){let pc=new RTCPeerConnection(cfg);peers.set(id,pc);if(stream)stream.getTracks().forEach(t=>pc.addTrack(t,stream));pc.onicecandidate=e=>{if(e.candidate)socket.emit('signal',{room:code,target:id,signal:{candidate:e.candidate}})};pc.ontrack=e=>{let v=document.getElementById('peer-'+id);if(!v){v=document.createElement('video');v.id='peer-'+id;v.autoplay=true;v.playsInline=true;document.getElementById('videos').append(v)}v.srcObject=e.streams[0]};pc.onconnectionstatechange=()=>{if(['failed','closed','disconnected'].includes(pc.connectionState)){pc.close();peers.delete(id);document.getElementById('peer-'+id)?.remove()}};if(offer){let d=await pc.createOffer();await pc.setLocalDescription(d);socket.emit('signal',{room:code,target:id,signal:{description:pc.localDescription}})}return pc}
+socket.emit('join',{room:code});socket.on('peer-joined',d=>peer(d.sid,true));socket.on('signal',async d=>{let pc=peers.get(d.from)||await peer(d.from,false);try{if(d.signal.description){await pc.setRemoteDescription(d.signal.description);if(d.signal.description.type==='offer'){let a=await pc.createAnswer();await pc.setLocalDescription(a);socket.emit('signal',{room:code,target:d.from,signal:{description:pc.localDescription}})}}else if(d.signal.candidate)await pc.addIceCandidate(d.signal.candidate)}catch(e){console.warn(e)}});socket.on('peer-left',d=>{peers.get(d.sid)?.close();peers.delete(d.sid);document.getElementById('peer-'+d.sid)?.remove()});socket.on('chat',d=>msg(d.username,d.message));
+document.getElementById('chatForm').addEventListener('submit',e=>{e.preventDefault();let i=document.getElementById('chatInput'),v=i.value.trim();if(v){socket.emit('chat',{room:code,message:v});i.value=''}});
+document.getElementById('cameraBtn').onclick=async()=>{try{if(!stream)await startMedia();else stream.getVideoTracks().forEach(t=>t.enabled=!t.enabled)}catch(e){status.textContent='دسترسی دوربین ممکن نشد؛ مجوز مرورگر و HTTPS را بررسی کن.'}};
+document.getElementById('micBtn').onclick=async()=>{try{if(!stream)await startMedia();else stream.getAudioTracks().forEach(t=>t.enabled=!t.enabled)}catch(e){status.textContent='دسترسی میکروفون ممکن نشد.'}};
+document.getElementById('shareBtn').onclick=async()=>{try{screen=await navigator.mediaDevices.getDisplayMedia({video:true});let track=screen.getVideoTracks()[0];for(let pc of peers.values()){let sender=pc.getSenders().find(s=>s.track?.kind==='video');if(sender)await sender.replaceTrack(track)}local.srcObject=screen;track.onended=async()=>{if(stream){local.srcObject=stream;for(let pc of peers.values()){let sender=pc.getSenders().find(s=>s.track?.kind==='video');let cam=stream.getVideoTracks()[0];if(sender&&cam)await sender.replaceTrack(cam)}}}}catch(e){status.textContent='اشتراک‌گذاری صفحه لغو شد.'}};
+})();
+</script>{% endblock %}"""
+
+ERROR = r"""{% extends "base.html" %}{% block content %}<section class="panel auth"><div class="tag">NOVA ROOM</div><h1>دسترسی ممکن نیست</h1><p class="muted">{{message}}</p><a class="btn" href="{{url_for('home')}}">بازگشت به خانه</a></section>{% endblock %}"""
+
+app.jinja_loader = DictLoader({"base.html": BASE})
+
+@app.route("/")
 def home():
- with conn() as c:rooms=c.execute("SELECT r.*,u.display AS owner_name FROM rooms r JOIN users u ON u.id=r.owner ORDER BY r.id DESC LIMIT 8").fetchall()
- return render_template("home.html",rooms=rooms)
-@app.route("/register",methods=["GET","POST"])
+    return render_template_string(HOME, title="NOVA ROOM | کلاس آنلاین")
+
+@app.route("/register", methods=["GET", "POST"])
 def register():
- if request.method=="POST":
-  un=request.form.get("username","").strip().lower();pw=request.form.get("password","");dn=request.form.get("display","").strip()
-  if len(un)<3 or len(pw)<8 or not dn:flash("نام نمایشی، نام کاربری ۳ حرفی و رمز حداقل ۸ کاراکتر لازم است.","error")
-  else:
-   try:
-    with conn() as c:c.execute("INSERT INTO users(username,password,display,role,created) VALUES(?,?,?,?,?)",(un,generate_password_hash(pw),dn,"student",datetime.now(timezone.utc).isoformat()))
-    flash("حساب ساخته شد؛ وارد شوید.","success");return redirect(url_for("login"))
-   except sqlite3.IntegrityError:flash("این نام کاربری قبلاً استفاده شده است.","error")
- return render_template("auth.html",mode="register")
-@app.route("/login",methods=["GET","POST"])
+    if request.method == "POST":
+        username = request.form.get("username", "").strip()
+        password = request.form.get("password", "")
+        if len(username) < 3 or len(password) < 6:
+            flash("نام کاربری حداقل ۳ و رمز عبور حداقل ۶ کاراکتر باشد.")
+        else:
+            try:
+                with get_db() as conn:
+                    conn.execute("INSERT INTO users(username,password,role) VALUES(?,?,?)",
+                                 (username, generate_password_hash(password), "student"))
+                flash("حساب ساخته شد. حالا وارد شوید.")
+                return redirect(url_for("login"))
+            except sqlite3.IntegrityError:
+                flash("این نام کاربری قبلاً استفاده شده است.")
+    return render_template_string(AUTH, mode="register", title="ثبت‌نام | NOVA ROOM")
+
+@app.route("/login", methods=["GET", "POST"])
 def login():
- if request.method=="POST":
-  with conn() as c:r=c.execute("SELECT * FROM users WHERE username=?",(request.form.get("username","").strip().lower(),)).fetchone()
-  if r and check_password_hash(r["password"],request.form.get("password","")):
-   session.clear();session["uid"]=r["id"];return redirect(request.args.get("next") or url_for("dashboard"))
-  flash("نام کاربری یا رمز اشتباه است.","error")
- return render_template("auth.html",mode="login")
-@app.get("/logout")
-def logout():session.clear();return redirect("/")
-@app.get("/dashboard")
-@required
+    if request.method == "POST":
+        username = request.form.get("username", "").strip()
+        password = request.form.get("password", "")
+        with get_db() as conn:
+            user = conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+        if user and check_password_hash(user["password"], password):
+            session.clear()
+            session.update(user_id=user["id"], username=user["username"], role=user["role"])
+            return redirect(url_for("dashboard"))
+        flash("نام کاربری یا رمز عبور اشتباه است.")
+    return render_template_string(AUTH, mode="login", title="ورود | NOVA ROOM")
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("home"))
+
+@app.route("/dashboard")
+@logged_in
 def dashboard():
- u=me()
- with conn() as c:
-  if u["role"]=="admin":rooms=c.execute("SELECT r.*,u.display AS owner_name FROM rooms r JOIN users u ON u.id=r.owner ORDER BY r.id DESC").fetchall()
-  elif u["role"]=="teacher":rooms=c.execute("SELECT r.*,u.display AS owner_name FROM rooms r JOIN users u ON u.id=r.owner WHERE owner=? ORDER BY r.id DESC",(u["id"],)).fetchall()
-  else:rooms=c.execute("SELECT r.*,u.display AS owner_name FROM rooms r JOIN users u ON u.id=r.owner WHERE status='live'").fetchall()
- return render_template("dashboard.html",rooms=rooms)
-@app.post("/rooms/create")
-@allowed("admin","teacher")
-def create():
- title=request.form.get("title","").strip()
- if not title:flash("عنوان کلاس را وارد کنید.","error");return redirect("/dashboard")
- code="".join(secrets.choice(string.ascii_uppercase+string.digits) for _ in range(7))
- with conn() as c:c.execute("INSERT INTO rooms(code,title,description,owner,status,created) VALUES(?,?,?,?,?,?)",(code,title,request.form.get("description",""),me()["id"],"scheduled",datetime.now(timezone.utc).isoformat()))
- return redirect("/dashboard")
-@app.post("/rooms/<code>/status")
-@required
-def status(code):
- r=getroom(code);u=me()
- if not r:abort(404)
- if not manager(u,r):abort(403)
- s=request.form.get("status")
- if s not in ("live","ended","scheduled"):abort(400)
- with conn() as c:c.execute("UPDATE rooms SET status=? WHERE code=?",(s,code))
- socketio.emit("room-status",{"status":s},to=code);return redirect("/dashboard")
-@app.get("/room/<code>")
-@required
-def room(code):
- r=getroom(code);u=me()
- if not r:abort(404)
- if r["status"]!="live" and not manager(u,r):flash("این اتاق اکنون فعال نیست.","error");return redirect("/dashboard")
- ice=__import__("json").loads(os.getenv("ICE_SERVERS_JSON",'[{"urls":"stun:stun.l.google.com:19302"}]'))
- return render_template("room.html",room=r,ice=ice)
-@socketio.on("join-room")
-def join(data):
- u=me();code=(data or {}).get("code","");r=getroom(code)
- if not u or not r or (r["status"]!="live" and not manager(u,r)):emit("room-error",{"message":"اجازه ورود به این اتاق وجود ندارد."});return
- join_room(code);socketio.server.save_session(request.sid,{"code":code,"user":u})
- emit("participant-joined",{"sid":request.sid,"name":u["display"]},to=code,include_self=False)
- emit("room-joined",{"name":u["display"]})
-@socketio.on("signal")
-def signal(d):
- s=socketio.server.get_session(request.sid) or {}
- if s.get("code") and d.get("kind") in ("offer","answer","ice") and d.get("target"):
-  emit("signal",{"sender":request.sid,"kind":d["kind"],"payload":d.get("payload")},to=d["target"])
-@socketio.on("chat-message")
-def chat(d):
- s=socketio.server.get_session(request.sid) or {};u=s.get("user")
- if s.get("code") and u:
-  m=(d.get("message") or "").strip()[:1000]
-  if m:emit("chat-message",{"name":u["display"],"message":m},to=s["code"])
-@socketio.on("leave-room")
-def leave():
- s=socketio.server.get_session(request.sid) or {};code=s.get("code")
- if code:leave_room(code);emit("participant-left",{"sid":request.sid},to=code)
-@socketio.on("disconnect")
-def disconnect():
- s=socketio.server.get_session(request.sid) or {}
- if s.get("code"):emit("participant-left",{"sid":request.sid},to=s["code"])
+    with get_db() as conn:
+        rooms = conn.execute("SELECT rooms.*,users.username owner FROM rooms JOIN users ON users.id=rooms.owner_id ORDER BY rooms.id DESC").fetchall()
+    return render_template_string(DASH, rooms=rooms, title="داشبورد | NOVA ROOM")
+
+@app.route("/rooms/create", methods=["POST"])
+@logged_in
+def create_room():
+    if session.get("role") not in ("teacher", "admin"):
+        abort(403)
+    title = request.form.get("title", "").strip()[:80]
+    if not title:
+        flash("عنوان کلاس را وارد کن.")
+        return redirect(url_for("dashboard"))
+    code = secrets.token_urlsafe(6)
+    with get_db() as conn:
+        conn.execute("INSERT INTO rooms(code,title,owner_id) VALUES(?,?,?)", (code, title, session["user_id"]))
+    return redirect(url_for("classroom", code=code))
+
+@app.route("/rooms/<code>")
+@logged_in
+def classroom(code):
+    with get_db() as conn:
+        room = conn.execute("SELECT * FROM rooms WHERE code=?", (code,)).fetchone()
+    if not room:
+        abort(404)
+    return render_template_string(ROOM, room=room, title=room["title"] + " | NOVA ROOM")
+
+@app.route("/rooms/<code>/toggle", methods=["POST"])
+@logged_in
+def toggle_room(code):
+    with get_db() as conn:
+        room = conn.execute("SELECT * FROM rooms WHERE code=?", (code,)).fetchone()
+        if not room:
+            abort(404)
+        if session.get("role") != "admin" and room["owner_id"] != session["user_id"]:
+            abort(403)
+        conn.execute("UPDATE rooms SET active=? WHERE code=?", (0 if room["active"] else 1, code))
+    return redirect(url_for("classroom", code=code))
+
 @app.errorhandler(403)
-def forbidden(e):return render_template("error.html",code=403,message="دسترسی مجاز نیست."),403
+def forbidden(_):
+    return render_template_string(ERROR, message="برای انجام این کار مجوز نداری.", title="عدم دسترسی"), 403
+
 @app.errorhandler(404)
-def missing(e):return render_template("error.html",code=404,message="صفحه پیدا نشد."),404
-if __name__=="__main__":socketio.run(app,host="0.0.0.0",port=int(os.getenv("PORT",5000)),debug=False)
+def not_found(_):
+    return render_template_string(ERROR, message="صفحه یا کلاس موردنظر پیدا نشد.", title="پیدا نشد"), 404
+
+@socketio.on("join")
+def socket_join(data):
+    if not session.get("user_id"):
+        return
+    code = str(data.get("room", ""))
+    with get_db() as conn:
+        room = conn.execute("SELECT id FROM rooms WHERE code=?", (code,)).fetchone()
+    if not room:
+        return
+    join_room(code)
+    emit("peer-joined", {"sid": request.sid}, to=code, include_self=False)
+
+@socketio.on("signal")
+def socket_signal(data):
+    if not session.get("user_id"):
+        return
+    target = data.get("target")
+    if target:
+        emit("signal", {"from": request.sid, "signal": data.get("signal")}, to=target)
+
+@socketio.on("chat")
+def socket_chat(data):
+    if not session.get("user_id"):
+        return
+    code = str(data.get("room", ""))
+    message = str(data.get("message", "")).strip()[:1000]
+    if message:
+        with get_db() as conn:
+            room = conn.execute("SELECT id FROM rooms WHERE code=?", (code,)).fetchone()
+        if room:
+            emit("chat", {"username": session.get("username", "کاربر"), "message": message}, to=code)
+
+init_db()
+
+if __name__ == "__main__":
+    socketio.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
